@@ -1,0 +1,324 @@
+{
+  "name": "myinvestor-backend",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js"
+  },
+  "dependencies": {
+    "bcrypt": "^5.1.0",
+    "body-parser": "^1.20.0",
+    "cors": "^2.8.5",
+    "decimal.js": "^10.4.3",
+    "dotenv": "^16.0.0",
+    "express": "^4.18.2",
+    "firebase-admin": "^11.5.0",
+    "jsonwebtoken": "^9.0.0",
+    "pg": "^8.10.0"
+  },
+  "devDependencies": {
+    "nodemon": "^2.0.22"
+  }
+}
+node_modules/
+.env
+import express from "express";
+import bodyParser from "body-parser";
+import cors from "cors";
+import dotenv from "dotenv";
+dotenv.config();
+
+import authRoutes from "./routes/auth.js";
+import walletRoutes from "./routes/wallet.js";
+import tokenRoutes from "./routes/token.js";
+import adminRoutes from "./routes/admin.js";
+
+const app = express();
+app.use(cors());
+app.use(bodyParser.json());
+
+app.use("/api/auth", authRoutes);
+app.use("/api/wallet", walletRoutes);
+app.use("/api/token", tokenRoutes);
+app.use("/api/admin", adminRoutes);
+
+app.get("/health", (req, res) => {
+  res.json({ status: "OK" });
+});
+
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, () => console.log(`Backend running on port ${PORT}`));
+import pkg from "pg";
+const { Pool } = pkg;
+import dotenv from "dotenv";
+dotenv.config();
+
+export const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }
+});
+
+export async function query(text, params = []) {
+  const client = await pool.connect();
+  try {
+    return await client.query(text, params);
+  } finally {
+    client.release();
+  }
+}
+import jwt from "jsonwebtoken";
+import bcrypt from "bcrypt";
+import { query } from "./db.js";
+import dotenv from "dotenv";
+
+dotenv.config();
+
+const SECRET = process.env.JWT_SECRET;
+
+export function generateToken(userId) {
+  return jwt.sign({ userId }, SECRET, { expiresIn: "7d" });
+}
+
+export async function hashPassword(password) {
+  return bcrypt.hash(password, 10);
+}
+
+export async function verifyPassword(password, hash) {
+  return bcrypt.compare(password, hash);
+}
+import admin from "firebase-admin";
+
+if (!admin.apps.length) {
+  const svc = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+  admin.initializeApp({
+    credential: admin.credential.cert(JSON.parse(svc))
+  });
+}
+
+export async function sendNotification(token, title, body) {
+  try {
+    await admin.messaging().send({
+      token,
+      notification: { title, body }
+    });
+  } catch (e) {
+    console.log("FCM Error:", e.message);
+  }
+}
+import jwt from "jsonwebtoken";
+import dotenv from "dotenv";
+dotenv.config();
+
+export function requireAuth(req, res, next) {
+  const header = req.headers.authorization;
+
+  if (!header) return res.status(401).json({ error: "No token" });
+
+  const token = header.split(" ")[1];
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.userId = decoded.userId;
+    next();
+  } catch (e) {
+    return res.status(401).json({ error: "Invalid token" });
+  }
+}
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+CREATE TABLE users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  full_name TEXT,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE wallets (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  balance NUMERIC(18,2) DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE token_balances (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  amount NUMERIC(30,8) DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE token_price (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  price NUMERIC(18,2) NOT NULL,
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+INSERT INTO token_price(price)
+SELECT 10 WHERE NOT EXISTS (SELECT 1 FROM token_price);
+import express from "express";
+import { query } from "../db.js";
+import { hashPassword, verifyPassword, generateToken } from "../auth.js";
+
+const router = express.Router();
+
+// REGISTER
+router.post("/register", async (req, res) => {
+  const { email, password, full_name } = req.body;
+
+  try {
+    const hash = await hashPassword(password);
+
+    const user = await query(
+      `INSERT INTO users(email, password_hash, full_name)
+       VALUES ($1, $2, $3) RETURNING id, email, full_name`,
+      [email, hash, full_name]
+    );
+
+    const userId = user.rows[0].id;
+
+    await query(`INSERT INTO wallets(user_id) VALUES ($1)`, [userId]);
+    await query(`INSERT INTO token_balances(user_id) VALUES ($1)`, [userId]);
+
+    res.json({ success: true });
+  } catch (e) {
+    res.status(400).json({ error: "Email already exists" });
+  }
+});
+
+// LOGIN
+router.post("/login", async (req, res) => {
+  const { email, password } = req.body;
+
+  const user = await query(`SELECT * FROM users WHERE email=$1`, [email]);
+
+  if (user.rowCount === 0)
+    return res.status(400).json({ error: "Invalid email" });
+
+  const valid = await verifyPassword(password, user.rows[0].password_hash);
+
+  if (!valid) return res.status(400).json({ error: "Wrong password" });
+
+  const token = generateToken(user.rows[0].id);
+
+  res.json({
+    token,
+    user: {
+      id: user.rows[0].id,
+      email: user.rows[0].email,
+      full_name: user.rows[0].full_name
+    }
+  });
+});
+
+export default router;
+import express from "express";
+import { query } from "../db.js";
+import { requireAuth } from "../middleware/authMiddleware.js";
+
+const router = express.Router();
+
+// GET wallet balance
+router.get("/", requireAuth, async (req, res) => {
+  const w = await query(`SELECT balance FROM wallets WHERE user_id=$1`, [
+    req.userId
+  ]);
+  res.json({ balance: w.rows[0].balance });
+});
+
+// Fake deposit (for demo)
+router.post("/deposit", requireAuth, async (req, res) => {
+  const { amount } = req.body;
+
+  await query(
+    `UPDATE wallets SET balance = balance + $1 WHERE user_id=$2`,
+    [amount, req.userId]
+  );
+
+  res.json({ success: true });
+});
+
+export default router;
+import express from "express";
+import { query } from "../db.js";
+import { requireAuth } from "../middleware/authMiddleware.js";
+
+const router = express.Router();
+
+// GET current price
+router.get("/price", async (req, res) => {
+  const p = await query(`SELECT price FROM token_price LIMIT 1`);
+  res.json({ price: p.rows[0].price });
+});
+
+// BUY TOKENS
+router.post("/buy", requireAuth, async (req, res) => {
+  const { amount_inr } = req.body;
+
+  const p = await query(`SELECT price FROM token_price LIMIT 1`);
+  const price = p.rows[0].price;
+
+  const qty = amount_inr / price;
+
+  // Deduct fiat wallet
+  await query(
+    `UPDATE wallets SET balance = balance - $1 WHERE user_id=$2 AND balance >= $1`,
+    [amount_inr, req.userId]
+  );
+
+  // Add tokens
+  await query(
+    `UPDATE token_balances SET amount = amount + $1 WHERE user_id=$2`,
+    [qty, req.userId]
+  );
+
+  res.json({ success: true, qty });
+});
+
+// SELL TOKENS
+router.post("/sell", requireAuth, async (req, res) => {
+  const { qty } = req.body;
+
+  const p = await query(`SELECT price FROM token_price LIMIT 1`);
+  const price = p.rows[0].price;
+
+  const amount_inr = qty * price;
+
+  // Deduct tokens
+  await query(
+    `UPDATE token_balances SET amount = amount - $1 WHERE user_id=$2 AND amount >= $1`,
+    [qty, req.userId]
+  );
+
+  // Add INR
+  await query(
+    `UPDATE wallets SET balance = balance + $1 WHERE user_id=$2`,
+    [amount_inr, req.userId]
+  );
+
+  res.json({ success: true, amount_inr });
+});
+
+export default router;
+import express from "express";
+import { query } from "../db.js";
+import { sendNotification } from "../notify.js";
+
+const router = express.Router();
+
+// ADMIN price update
+router.post("/update-price", async (req, res) => {
+  const { new_price } = req.body;
+
+  await query(`UPDATE token_price SET price=$1, updated_at=now()`, [new_price]);
+
+  // Send push notification to ALL users (optional)
+  // If you store FCM tokens, send them here
+
+  res.json({ success: true });
+});
+
+export default router;
+
